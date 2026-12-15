@@ -642,6 +642,11 @@ func accept(cmd uint16, pkt []byte) (res []byte, err error) {
 		}
 	case SMB2_READ:
 		if status == STATUS_BUFFER_OVERFLOW {
+			// named pipe message larger than the read buffer: the response still carries the first part
+			// of the message; keep it so ReadMessage can return it together with ErrMoreData.
+			if !ReadResponseDecoder(p.Data()).IsInvalid() {
+				return p.Data(), &ResponseError{Code: uint32(status)}
+			}
 			return nil, &ResponseError{Code: uint32(status)}
 		}
 	case SMB2_CHANGE_NOTIFY:
