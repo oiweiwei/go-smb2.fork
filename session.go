@@ -249,6 +249,11 @@ func sessionSetup(conn *conn, i Initiator, ctx context.Context) (*session, error
 		return nil, &InvalidResponseError{"broken session setup response format"}
 	}
 
+	// The receiver skips verification until the session is enabled, so the final response is verified here.
+	if conn.requireSigning && (PacketCodec(pkt).Flags()&SMB2_FLAGS_SIGNED == 0 || !s.verify(pkt)) {
+		return nil, &InvalidResponseError{"unverified session setup response"}
+	}
+
 	s.sessionFlags = r.SessionFlags()
 
 	// now, allow access from receiver
