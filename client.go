@@ -2158,3 +2158,95 @@ func (fs *FileStat) IsDir() bool {
 func (fs *FileStat) Sys() interface{} {
 	return fs
 }
+
+// ---- named pipe (message mode) I/O -------------------------------------------------------------
+//
+// File.Read / File.Write hold f.m for the whole SMB round trip and track a file offset. For a named
+// pipe that makes a blocked Read stop every Write on the same handle (no full duplex, a request/
+// response protocol cannot send a cancel while it waits for a response) and the offset is meaningless.
+// The methods below do not take f.m, never seek, and are safe to use concurrently with each other
+// and with Transceive.
+
+// ErrMoreData reports that the pipe message did not fit into the buffer: the returned bytes are the
+// first part of the message and the remainder is returned by the next ReadMessage (Win32
+// ERROR_MORE_DATA / NT STATUS_BUFFER_OVERFLOW warning).
+var ErrMoreData = fmt.Errorf("smb2: more data is available in the pipe message")
+
+// ReadMessage reads at most one pipe message (up to len(b), clamped to the negotiated max read size)
+// into b. If the message is larger than the buffer it returns the data read so far and ErrMoreData.
+func (f *File) ReadMessage(b []byte) (int, error) {
+	n := len(b)
+	if mx := f.maxReadSize(); n > mx {
+		n = mx
+	}
+	if n == 0 {
+		return 0, nil
+	}
+
+	creditCharge, m, err := f.fs.loanCredit(n)
+	if err != nil {
+		f.fs.chargeCredit(creditCharge)
+		return 0, err
+	}
+
+	req := &ReadRequest{
+		Length:       uint32(m),
+		MinimumCount: 1,
+	}
+	req.FileId = f.fd
+	req.CreditCharge = creditCharge
+
+	res, err := f.sendRecv(SMB2_READ, req)
+	more := false
+	if err != nil {
+		rerr, ok := err.(*ResponseError)
+		if !ok || NtStatus(rerr.Code) != STATUS_BUFFER_OVERFLOW {
+			f.fs.chargeCredit(creditCharge)
+			return 0, &os.PathError{Op: "read", Path: f.name, Err: err}
+		}
+		more = true // warning status: the response carries valid data
+	}
+
+	r := ReadResponseDecoder(res)
+	if r.IsInvalid() {
+		return 0, &InvalidResponseError{"broken read response format"}
+	}
+	k := copy(b, r.Data())
+	if more {
+		return k, ErrMoreData
+	}
+	return k, nil
+}
+
+// WriteMessage writes b as ONE pipe message. It fails instead of splitting a message that exceeds the
+// negotiated max write size (splitting would turn one message into several).
+func (f *File) WriteMessage(b []byte) (int, error) {
+	if len(b) > f.maxWriteSize() {
+		return 0, &InternalError{fmt.Sprintf("pipe message of %d bytes exceeds max write size %d", len(b), f.maxWriteSize())}
+	}
+	n, err := f.writeAt(b, 0)
+	if err != nil {
+		return 0, &os.PathError{Op: "write", Path: f.name, Err: err}
+	}
+	return n, nil
+}
+
+// Transceive performs FSCTL_PIPE_TRANSCEIVE: it writes p as one message and reads the first response
+// message into out in a single transaction. Unlike Transcieve it keeps the data returned with a
+// STATUS_BUFFER_OVERFLOW warning and reports ErrMoreData, so the caller can fetch the rest with
+// ReadMessage instead of silently losing the head of the message.
+func (f *File) Transceive(p, out []byte) (int, error) {
+	output, err := f.ioctl(&IoctlRequest{
+		CtlCode:           FSCTL_PIPE_TRANSCEIVE,
+		MaxOutputResponse: uint32(len(out)),
+		Flags:             SMB2_0_IOCTL_IS_FSCTL,
+		Input:             (encoderBytes)(p),
+	})
+	if err != nil {
+		if rerr, ok := err.(*ResponseError); ok && NtStatus(rerr.Code) == STATUS_BUFFER_OVERFLOW && output != nil {
+			return copy(out, output), ErrMoreData
+		}
+		return 0, err
+	}
+	return copy(out, output), nil
+}
